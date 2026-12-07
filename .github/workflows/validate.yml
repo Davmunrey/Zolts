@@ -39,7 +39,7 @@ jobs:
 
       # The spend guard is a Node package. The agent tests skip without it,
       # and a skipped cost-control test is the kind CI must not report green.
-      - run: npm install -g @trazum/mcp@2.3.0
+      - run: npm install -g @trazum/mcp@3.0.6
 
       # The tests dump with pg_dump and restore into the postgres:16 service.
       # The runner's own client follows the image's newest PostgreSQL, and a

@@ -108,12 +108,26 @@ def test_a_refusal_carries_a_lever_and_the_agent_takes_it(guard):
     Ignoring it would make the alternatives decorative and the sequence would
     simply stop.
     """
-    # A window where the frontier model no longer fits and the cheap one still
+    # A window where the frontier model no longer fits and a cheaper one still
     # does. Measured against the real guard rather than assumed: outside it the
     # downgrade is not the behaviour under test.
+    #
+    # Which model the lever names belongs to the guard's catalogue, not to this
+    # file. A name written here is a second pricing table, and it drifted the
+    # day the catalogue learned a cheaper model (#117). So the premise is asked
+    # of the guard with the agent's own call, and the lever is worked out here
+    # from the raw alternatives rather than read back from the property the
+    # agent uses.
     client = StubClient()
+    refusal = guard.check(model=client.model, input_tokens=client.tokens,
+                          output_tokens=400, consumed_usd=39.98, limit_usd=40.0)
+    usable = [a for a in refusal.alternatives if a.fits and a.model]
+    assert refusal.verdict == "no" and usable, "the premise: a refusal with a lever"
+    lever = max(usable, key=lambda a: a.saving_usd)
+    assert lever.model != client.model and lever.saving_usd > 0
+
     result = _draft(client, guard, consumed_usd=39.98, limit_usd=40.0)
-    assert result.model == "claude-haiku-4-5", "it should have taken the lever"
+    assert result.model == lever.model, "it should have taken the lever"
     assert client.calls == [result.model], "and called the cheaper model, not the first one"
     assert result.meta["downgraded"] is True
     assert result.spend.allowed
