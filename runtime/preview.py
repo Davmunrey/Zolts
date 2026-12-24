@@ -27,8 +27,6 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
-import psycopg
-
 from runtime import policy_packs
 from runtime.engine import audience, enroll, gate, triggers
 from runtime.repo import enrollments, entities, ledger
@@ -48,19 +46,9 @@ def members(cur, spec: dict[str, Any], program_key: str) -> list[str]:
         raise audience.AudienceError(
             f"program '{program_key}' excludes accounts with an open deal, and no "
             "connected CRM has delivered any deals to exclude them by")
-    try:
-        with cur.connection.transaction():
-            cur.execute(f"set local statement_timeout = {audience.STATEMENT_TIMEOUT_MS}")
-            cur.execute(f"select audience.{column} as id from ({sql}) as audience")
-            return [str(r["id"]) for r in cur.fetchall()]
-    except psycopg.errors.QueryCanceled as exc:
-        raise audience.AudienceError(
-            f"program '{program_key}' has an audience that did not answer within "
-            f"{audience.STATEMENT_TIMEOUT_MS}ms") from exc
-    except psycopg.Error as exc:
-        raise audience.AudienceError(
-            f"program '{program_key}' has an audience that failed: "
-            f"{str(exc).strip()[:200]}") from exc
+    rows = audience.answer(
+        cur, program_key, f"select audience.{column} as id from ({sql}) as audience")
+    return [str(r["id"]) for r in rows]
 
 
 def _first_contact(cur, spec: dict[str, Any], subject: str, column: str):
