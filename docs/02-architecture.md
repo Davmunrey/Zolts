@@ -930,6 +930,17 @@ A blueprint declares `policy.discount_authority` — `ecommerce-dtc` says `{max_
 
 **The call site is the guard, not the helper.** Deleting `person_id` from the send site left the entire suite green, because every test built its touches through the repository function directly. That is D-85 exactly, and it is fixed the same way: one test dispatches through the worker and reads the row back, and an AST bar requires every `record_touch` in the worker to name a person. There is no natural failure to catch this — the symptom is a fourth message in a week, to somebody nobody in this repository will ever be.
 
+**ADR-077 · An audience may call only the functions on a list, because row level security trusts a setting any query can change.**
+An audience is the tenant's own SQL, run in the tenant's own transaction, and the code beside it said row level security was the boundary *and holds regardless*. It did not. The policies read `zolts.tenant_id`, PostgreSQL lets any role set it, and an audience that called `set_config` read another tenant's accounts and left the rest of its transaction bound to them (D-110).
+
+| Decision | Why |
+|---|---|
+| **A list of what may be called, not of what may not** | Blocking `set_config` misses its unicode-escaped spelling and misses `query_to_xml`, which runs any string as SQL. A function nobody listed is refused, so the next one PostgreSQL adds is refused too. The list is `FUNCTIONS` in `runtime/engine/audience_sql.py` |
+| **Tokens, read by PostgreSQL's rules to the character** | A call hides wherever the check and the server disagree about where a string or a comment ends: a carriage return, a non-ASCII dollar tag, a number run into a quote. Quoting forms the check does not read are refused rather than guessed at |
+| **A second lock on the result** | The tenant is read before and after the query. If it moved, the result is discarded and the savepoint rolled back, which returns the transaction to its own tenant |
+
+**What this constrains.** Any future place that runs a tenant's SQL goes through the same check. A function an audience needs is added to the list after reading what it can reach, and never one that takes SQL, a setting or a relation by name. An audience already published with an unlisted function is refused when it is next evaluated, with the function named: enrolment stops rather than guesses.
+
 **ADR-076 · One tab stop per list, options under it, the pointer moved from the keyboard on every view, every control named, every icon hidden, contrast measured against what the text is drawn on.**
 Accessibility is table stakes for enterprise procurement and it is cheaper now than after the surface grows (`docs/28`, OX-13). `DESIGN.md` had already written the list contract; the console had a tab stop per row, moved the pointer only on Programs — and painted the programme list over any other view when ArrowDown was pressed there (D-109) — and drew its smallest ink at 4.48:1 on the canvas (D-108).
 

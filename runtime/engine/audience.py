@@ -37,6 +37,8 @@ from typing import Any
 
 import psycopg
 
+from runtime.engine import audience_sql
+
 # How long an audience may take to answer for one subject. It runs inside the
 # enrolment transaction, so a slow audience does not merely delay itself: it
 # holds the signal that triggered it. Bounded here rather than trusted.
@@ -44,11 +46,11 @@ STATEMENT_TIMEOUT_MS = 5_000
 
 SUBJECT_COLUMNS = ("account_id", "person_id")
 
-# Statements that write. The audience is the tenant's own SQL over the tenant's
-# own rows, so this is not a privilege boundary — row level security is, and it
-# holds regardless. This is the guard against a mistake: an audience that
+# Statements that write. This is the guard against a mistake: an audience that
 # writes would be executed once per signal by the worker, and the damage would
-# be discovered long after the publish that caused it.
+# be discovered long after the publish that caused it. It is not the tenant
+# boundary. That is row level security, which holds only while the audience
+# cannot change the setting it reads — `audience_sql` is what guarantees that.
 _WRITES = re.compile(
     r"\b(insert|update|delete|merge|truncate|drop|alter|create|grant|revoke|copy)\b",
     re.IGNORECASE)
@@ -97,6 +99,11 @@ def check(spec: dict[str, Any], program_key: str) -> None:
         raise AudienceError(
             f"program '{program_key}' has an audience that modifies data. "
             "An audience answers a question; it does not change the answer.")
+
+    try:
+        audience_sql.check(sql)
+    except audience_sql.RefusedSQL as exc:
+        raise AudienceError(f"program '{program_key}' has an audience that {exc}") from exc
 
     if not any(column in sql for column in SUBJECT_COLUMNS):
         raise AudienceError(
@@ -159,18 +166,36 @@ def includes(cur, spec: dict[str, Any], program_key: str, entity_id: str) -> boo
             "deals and sync it, or remove the clause and accept that outbound may "
             "reach an account the sales team is already in a deal with.")
 
-    # A savepoint, because a failing statement aborts the whole transaction and
-    # everything after it — including the audit row that records *why* the
-    # enrolment was refused. Catching the exception without this leaves the
-    # caller holding a transaction in which nothing further can run, so the
-    # signal that triggered the enrolment would be lost too.
+    return bool(answer(
+        cur, program_key,
+        f"select 1 from ({sql}) as audience where audience.{column} = %s limit 1",
+        (entity_id,)))
+
+
+def answer(cur, program_key: str, query: str, params: tuple | None = None) -> list[Any]:
+    """Run an audience that `check` has accepted, and refuse if it moved tenant.
+
+    A savepoint, because a failing statement aborts the whole transaction and
+    everything after it — including the audit row that records *why* the
+    enrolment was refused. Catching the exception without this leaves the
+    caller holding a transaction in which nothing further can run, so the
+    signal that triggered the enrolment would be lost too.
+
+    The tenant is read before and after. `check` is what keeps an audience from
+    changing it; this is the second lock, and rolling the savepoint back is
+    what returns the transaction to the tenant it was opened for.
+    """
     try:
         with cur.connection.transaction():
+            bound = _tenant(cur)
             cur.execute(f"set local statement_timeout = {STATEMENT_TIMEOUT_MS}")
-            cur.execute(
-                f"select 1 from ({sql}) as audience where audience.{column} = %s limit 1",
-                (entity_id,))
-            found = cur.fetchone() is not None
+            cur.execute(query, params)
+            rows = cur.fetchall()
+            if _tenant(cur) != bound:
+                raise AudienceError(
+                    f"program '{program_key}' has an audience that changed the "
+                    "tenant it was reading. Nothing it returned was used")
+            return rows
     except psycopg.errors.QueryCanceled as exc:
         raise AudienceError(
             f"program '{program_key}' has an audience that did not answer within "
@@ -183,4 +208,7 @@ def includes(cur, spec: dict[str, Any], program_key: str, entity_id: str) -> boo
             f"program '{program_key}' has an audience that failed: "
             f"{str(exc).strip()[:200]}") from exc
 
-    return found
+
+def _tenant(cur) -> str:
+    cur.execute("select current_setting('zolts.tenant_id', true) as tenant")
+    return cur.fetchone()["tenant"]

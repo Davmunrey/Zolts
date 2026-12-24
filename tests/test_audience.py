@@ -12,9 +12,12 @@ The first test below is the one that would have failed before this existed.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
+import yaml
 
+from runtime import preview
 from runtime.engine import audience, enroll
 from tests.conftest import requires_app_role, requires_db
 
@@ -45,9 +48,9 @@ def test_an_audience_that_selects_no_subject_cannot_be_evaluated():
 
 
 def test_an_audience_that_writes_is_refused():
-    """Row level security is the privilege boundary and holds regardless. This
-    catches the mistake: an audience that writes would be run once per signal
-    by the worker, and found long after the publish that caused it."""
+    """The guard against a mistake, not the tenant boundary: an audience that
+    writes would be run once per signal by the worker, and found long after the
+    publish that caused it."""
     with pytest.raises(audience.AudienceError, match="modifies data"):
         audience.check(_spec("delete from account returning id as account_id"), "demo")
 
@@ -69,12 +72,95 @@ def test_a_missing_audience_is_refused():
         audience.check(spec, "demo")
 
 
+# Row level security reads the tenant from a setting any role may change, so an
+# audience that can reach the setting chooses whose rows it reads. Each of these
+# reached it, or hid a call from a check that reads the text less exactly than
+# PostgreSQL does. ADR-077.
+_CALL = "set_config('zolts.tenant_id', 'x', true) as account_id"
+ESCAPES = {
+    "a call": f"select {_CALL}",
+    "a call spaced out": "select set_config /* ( */ ('a', 'b', true) as account_id",
+    "a qualified call": f"select pg_catalog . {_CALL}",
+    "a quoted call": "select \"set_config\"('a', 'b', true) as account_id",
+    "a unicode-escaped call": "select U&\"set\\005fconfig\"('a', 'b', true) as account_id",
+    "SQL inside a string": "select query_to_xml('select 1', true, true, '') as account_id",
+    "hidden by an escape string": f"select E'\\'', {_CALL}, '",
+    "hidden by a dollar quote": f"select $$'$$, {_CALL}, $$'$$",
+    "hidden by a non-ASCII dollar tag":
+        f"select $\u00e9\u00a0$'$\u00e9\u00a0$, {_CALL}, $\u00e9\u00a0$'$\u00e9\u00a0$",
+    "after a comment ended by a carriage return": f"select 1 -- \r , {_CALL}",
+    "after a comment inside a comment": f"select /* /* */ ' */ {_CALL}, ''",
+    "after a number run into a string": f"select 1e'\\'', {_CALL}, '",
+    "a second statement": "select id as account_id from account; select 1",
+    "leaving the parentheses":
+        "select id as account_id from account) as a, (select id as account_id from account",
+    "an unfinished comment": "select id as account_id from account /* ",
+    "other sessions": "select query as account_id from pg_stat_activity",
+}
+
+
+@pytest.mark.parametrize("sql", ESCAPES.values(), ids=ESCAPES)
+def test_an_audience_that_could_leave_its_tenant_is_refused(sql):
+    with pytest.raises(audience.AudienceError):
+        audience.check(_spec(sql), "demo")
+
+
+def test_every_shipped_audience_is_still_accepted():
+    """The list of functions is only right if what we publish passes it."""
+    found = 0
+    for path in sorted(Path(__file__).parent.parent.glob("**/*.yaml")):
+        for document in yaml.safe_load_all(path.read_text(encoding="utf-8")):
+            spec = document.get("spec") if isinstance(document, dict) else None
+            if isinstance(spec, dict) and (spec.get("audience") or {}).get("sql"):
+                audience.check(spec, path.name)
+                found += 1
+    assert found >= 4, "the shipped programs are not where this test looks for them"
+
+
+@pytest.mark.parametrize("sql", [
+    "select a.id as account_id from account a where lower(a.name) in ('x', 'y') -- why (",
+    "select a.id as account_id from account a where a.name = 'it''s; (not) a -- call('",
+    "with t as (select id, row_number() over (partition by country order by id) n from account)"
+    " select id as account_id from t where n = 1 and (id is not null or n in (1, 2))",
+    "select a.id as account_id from account a where a.created_at > now() - interval '7 days'"
+    " and cast(a.name as varchar(20)) <> ''",
+])
+def test_ordinary_sql_is_not_mistaken_for_an_escape(sql):
+    audience.check(_spec(sql), "demo")
+
+
 def test_the_subject_column_is_read_from_the_query():
     assert audience.subject_column("select p.id as person_id from person p") == "person_id"
     assert audience.subject_column(SOFTWARE_ONLY) == "account_id"
 
 
 # -- against a real database ----------------------------------------------
+
+@requires_app_role
+def test_an_audience_that_moves_tenant_is_refused_and_undone(
+        db, app_role_is_restricted, tenant, other_tenant, monkeypatch):
+    """The second lock, observed with the first one removed.
+
+    Without it the audience reads the other tenant's accounts, and everything
+    the transaction does next is done to that tenant as well.
+    """
+    monkeypatch.setattr(audience.audience_sql, "check", lambda sql: None)
+    victim = str(other_tenant["id"])
+    with db.tenant_tx(victim) as cur:
+        cur.execute("insert into account (tenant_id, name, domain)"
+                    " values (%s, 'Victim', 'victim.example') returning id", (victim,))
+        account = str(cur.fetchone()["id"])
+    spec = _spec(
+        f"with t as materialized (select set_config('zolts.tenant_id', '{victim}', true) v)"
+        " select a.id as account_id from t, account a where t.v is not null")
+    with db.tenant_tx(str(tenant["id"])) as cur:
+        for ask in (lambda: audience.includes(cur, spec, "demo", account),
+                    lambda: preview.members(cur, spec, "demo")):
+            with pytest.raises(audience.AudienceError, match="changed the tenant"):
+                ask()
+            cur.execute("select current_setting('zolts.tenant_id') as bound")
+            assert cur.fetchone()["bound"] == str(tenant["id"])
+
 
 @requires_db
 def test_an_account_outside_the_audience_is_not_enrolled(db, tenant):

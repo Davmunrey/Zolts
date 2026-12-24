@@ -86,6 +86,27 @@ MUTATIONS = (
         replace="    if False:",
         tests="tests/test_opportunity.py"),
     Mutation(
+        id="an-audience-calls-only-listed-functions",
+        claim="an audience cannot call a function that changes which tenant it reads",
+        path="runtime/engine/audience_sql.py",
+        find='    if kind == "name" and text.lower() not in FUNCTIONS | SYNTAX:',
+        replace="    if False:",
+        tests="tests/test_audience.py"),
+    Mutation(
+        id="a-carriage-return-ends-a-comment",
+        claim="a call cannot hide behind a comment PostgreSQL has already closed",
+        path="runtime/engine/audience_sql.py",
+        find=r"--[^\n\r]*",
+        replace=r"--[^\n]*",
+        tests="tests/test_audience.py"),
+    Mutation(
+        id="an-audience-that-moves-tenant-is-discarded",
+        claim="a query that changed the tenant returns nothing and is rolled back",
+        path="runtime/engine/audience.py",
+        find="            if _tenant(cur) != bound:",
+        replace="            if False:",
+        tests="tests/test_audience.py"),
+    Mutation(
         id="a-previous-key-still-opens",
         claim="a credential sealed under the old key opens during a rotation",
         path="runtime/crypto.py",
